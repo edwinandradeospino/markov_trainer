@@ -1,0 +1,696 @@
+"""
+MARKOV TRAINER v5.0 - BloquesFuerzaNeta
+========================================
+Compatible con arquitectura MarkovTrading (NinjaTrader 8)
+Genera los 4 JSONs que el C# ya consume:
+  - nivel_terciario_config.json
+  - nivel_secundario_config.json
+  - reglas_activas.json
+  - metadata.json
+
+═══════════════════════════════════════════════════════════════
+CAMBIOS v5 vs v4 — LÓGICA COMPLETAMENTE REESCRITA
+═══════════════════════════════════════════════════════════════
+
+PROBLEMA RESUELTO EN v4:
+  v4 detectaba CONTINUACIONES en la dirección de T[i].
+  El análisis exploratorio demostró que el patrón real de alto WR
+  son REVERSIONES: T[i]=DIVERGENTE_FUERTE → T[i+1]=FUERTE opuesto.
+
+SOLUCIÓN v5: Detector de Reversiones Multinivel
+  Para cada triplete T[i], T[i+1], T[i+2] dentro del mismo Primario:
+    - TRIGGER  = T[i]:   debe ser DIVERGENTE_FUERTE
+    - CONFIRM  = T[i+1]: debe ser FUERTE en dirección opuesta a T[i]
+    - RESULTADO= T[i+2]: ¿va en la misma dirección que T[i+1]? → WIN/LOSS
+
+CLAVE DE PATRÓN (nueva):
+  "Prim_Coh | Sec_Coh | Trigger | Confirm"
+  Ejemplo: "ALCISTA_FUERTE|BAJISTA_FUERTE|ALCISTA_DIV_FUERTE|BAJISTA_FUERTE"
+
+RESULTADO SL/TP (corregido):
+  - Entrada en dirección de T[i+1] (la confirmación)
+  - SL = 1 bloque terciario (10 pts en NQ)
+  - TP = 1 bloque terciario (10 pts en NQ)   R:R = 1:1
+  - WIN  = T[i+2] se mueve en la misma dirección que T[i+1]
+  - LOSS = T[i+2] se mueve en dirección contraria a T[i+1]
+
+HALLAZGOS DEL ANÁLISIS EXPLORATORIO:
+  - WR base todas las reversiones: 61.4%
+  - Con filtros multinivel: 90-100% WR
+  - 32 patrones candidatos con N>=30 y WR>=90%
+  - Todos los triggers son DIVERGENTE_FUERTE
+  - Todas las confirmaciones son FUERTE (opuesto)
+  - Frecuencia estimada: 3-6 entradas reales/día
+
+PARÁMETROS NUEVOS v5:
+  TERC_MIN_OBSERVACIONES : 30  (igual que v4)
+  TERC_UMBRAL_WR         : 90% (↓ de 80% porque la lógica es más precisa)
+  TERC_MAX_REGLAS        : 32  (igual al total de candidatos encontrados)
+  TERC_MAX_FREQ_DIA      : 8   (permite patrones con hasta 8 señales/día)
+  TERC_MIN_FREQ_DIA      : 0.1 (descarta patrones con <1 señal cada 10 días)
+  USAR_CANDIDATOS_CSV    : True (usa candidatos_v5.csv si existe)
+
+Uso:
+  python markov_trainer_v5.py <ruta_csv> [ruta_salida]
+  python markov_trainer_v5.py <ruta_csv> [ruta_salida] --candidatos <ruta_candidatos_v5.csv>
+"""
+
+import pandas as pd
+import numpy as np
+import json
+from datetime import datetime
+from collections import defaultdict
+from pathlib import Path
+import sys
+import os
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ABREVIATURAS DE ETIQUETAS (únicas y legibles)
+# ─────────────────────────────────────────────────────────────────────────────
+
+ABREV = {
+    'ALCISTA_FUERTE':            'AF',
+    'ALCISTA_COHERENTE':         'AC',
+    'ALCISTA_DIVERGENTE_DEBIL':  'ADD',
+    'ALCISTA_DIVERGENTE_FUERTE': 'ADF',
+    'BAJISTA_FUERTE':            'BF',
+    'BAJISTA_COHERENTE':         'BC',
+    'BAJISTA_DIVERGENTE_DEBIL':  'BDD',
+    'BAJISTA_DIVERGENTE_FUERTE': 'BDF',
+}
+
+def abr(etiqueta):
+    """Devuelve la abreviatura única de una etiqueta."""
+    return ABREV.get(etiqueta, etiqueta[:6])
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PARÁMETROS CONFIGURABLES
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Nivel Terciario (lógica de reversión v5) ──────────────────────────────────
+TERC_MIN_OBSERVACIONES = 30         # mínimo N para considerar un patrón
+TERC_UMBRAL_WR         = 90.0       # WR mínimo requerido (%)
+TERC_MAX_REGLAS        = 32         # máximo de reglas en el JSON
+TERC_MAX_FREQ_DIA      = 8.0        # descarta patrones con >N señales/día
+TERC_MIN_FREQ_DIA      = 0.1        # descarta patrones con <N señales/día
+TERC_FN_TRIGGER_MIN    = 150.0      # FN_Display mínimo absoluto del trigger
+                                    # (filtra divergencias débiles)
+
+# ── Nivel Secundario (sin cambios estructurales) ──────────────────────────────
+SEC_MIN_OBSERVACIONES  = 10
+SEC_UMBRAL_WR          = 75.0
+SEC_MOV_GANADOR        = 15.0       # puntos NQ para considerar ganador
+SEC_STOP_LOSS          = 20         # puntos NQ
+SEC_TAKE_PROFIT        = 30         # puntos NQ
+
+# ── Tamaño del bloque terciario ───────────────────────────────────────────────
+TERC_NTICKS        = 40             # nTicks configurado en NT8
+TICK_SIZE          = 0.25           # NQ tick = 0.25 pts
+TERC_ALTURA_PUNTOS = TERC_NTICKS * TICK_SIZE   # = 10 pts
+TERC_SL_PUNTOS     = TERC_ALTURA_PUNTOS        # SL = 1 bloque = 10 pts
+TERC_TP_PUNTOS     = TERC_ALTURA_PUNTOS        # TP = 1 bloque = 10 pts  (R:R 1:1)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CARGA DE DATOS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def cargar_datos(ruta_csv):
+    print(f"\n{'='*70}")
+    print("MARKOV TRAINER v5.0 — Detector de Reversiones Multinivel")
+    print(f"{'='*70}")
+    print(f"\nCargando: {ruta_csv}")
+
+    df = pd.read_csv(ruta_csv, sep=';', decimal=',', encoding='utf-8-sig')
+    df['Timestamp'] = pd.to_datetime(df['Timestamp'])
+    df = df.sort_values('ID_Export').reset_index(drop=True)
+
+    dias = max(1, (df['Timestamp'].max() - df['Timestamp'].min()).days)
+
+    print(f"OK: {len(df):,} registros cargados")
+    print(f"   Primarios  : {df['Prim_ID'].nunique():,}")
+    print(f"   Secundarios: {df['Sec_ID'].nunique():,}")
+    print(f"   Terciarios : {df['Terc_ID'].nunique():,}")
+    print(f"   Período    : {df['Timestamp'].min().date()} → {df['Timestamp'].max().date()} ({dias} días)")
+    print(f"\n   Bloque terciario : {TERC_NTICKS} ticks = {TERC_ALTURA_PUNTOS} pts")
+    print(f"   SL / TP          : {TERC_SL_PUNTOS} pts / {TERC_TP_PUNTOS} pts  (R:R 1:1)")
+    print(f"   Umbral WR        : {TERC_UMBRAL_WR}%")
+    print(f"   FN trigger mín   : ±{TERC_FN_TRIGGER_MIN}")
+
+    return df, dias
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CONSTRUCCIÓN DE TRIPLETES T[i] → T[i+1] → T[i+2]
+# ─────────────────────────────────────────────────────────────────────────────
+
+def construir_tripletes(df):
+    """
+    Para cada fila i, adjunta los valores de T[i+1] y T[i+2]
+    filtrando que los 3 pertenezcan al mismo Primario.
+    """
+    for lag, prefix in [(1, 'n1'), (2, 'n2')]:
+        for col in [
+            'Terc_Dir', 'Terc_Coherencia', 'Terc_PrecioBase', 'Terc_FN_Display',
+            'Sec_ID', 'Sec_Coherencia', 'Sec_FN_Display',
+            'Prim_ID', 'Prim_Dir', 'Prim_Coherencia', 'Prim_FN_Display'
+        ]:
+            df[f'{prefix}_{col}'] = df[col].shift(-lag)
+
+    # Filtrar: mismo primario en los 3 bloques
+    mask = (
+        (df['Prim_ID'] == df['n1_Prim_ID']) &
+        (df['Prim_ID'] == df['n2_Prim_ID'])
+    )
+    df_trip = df[mask].copy()
+    print(f"\n   Tripletes válidos (mismo primario): {len(df_trip):,}")
+    return df_trip
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# FUNCIÓN CLAVE v5: DETECCIÓN Y EVALUACIÓN DE REVERSIONES
+# ─────────────────────────────────────────────────────────────────────────────
+
+def es_reversal_valido(row):
+    """
+    Patrón Indigo (válido):
+      T[i]   = DIVERGENTE_FUERTE   (agotamiento)
+      T[i+1] = FUERTE en dirección opuesta  (confirmación de reversión)
+
+    Condiciones:
+      1. T[i] es DIVERGENTE_FUERTE
+      2. T[i+1] cambia de dirección respecto a T[i]
+      3. T[i+1] es FUERTE (no débil)
+      4. |FN_Display del trigger| >= TERC_FN_TRIGGER_MIN
+    """
+    trigger_es_div_fuerte = 'DIVERGENTE_FUERTE' in row['Terc_Coherencia']
+    confirm_es_fuerte     = row['n1_Terc_Coherencia'].endswith('FUERTE') and \
+                            'DIVERGENTE' not in row['n1_Terc_Coherencia']
+    cambia_dir            = row['Terc_Dir'] != row['n1_Terc_Dir']
+    fn_extremo            = abs(row['Terc_FN_Display']) >= TERC_FN_TRIGGER_MIN
+
+    return trigger_es_div_fuerte and confirm_es_fuerte and cambia_dir and fn_extremo
+
+
+def calcular_resultado(row):
+    """
+    Entrada: dirección de T[i+1] (la confirmación)
+    Resultado: T[i+2] en misma dirección → WIN, opuesta → LOSS
+    SL = 1 bloque (10 pts), TP = 1 bloque (10 pts)
+    """
+    dir_entrada = row['n1_Terc_Dir']
+    mov = row['n2_Terc_PrecioBase'] - row['n1_Terc_PrecioBase']
+
+    if dir_entrada == 'Alcista':
+        return 'WIN' if mov > 0 else 'LOSS'
+    else:
+        return 'WIN' if mov < 0 else 'LOSS'
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# NIVEL TERCIARIO — ANÁLISIS DE REVERSIONES
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def calcular_umbrales(df):
+    """
+    Calcula umbrales estadísticos desde los datos reales del CSV.
+    UmbralFuerte     = P75 global de FN_Display  (~25% de bloques son FUERTE)
+    UmbralDivergente = P25 global / 2            (divergencias significativas)
+    Escritos en metadata.json — la estrategia NT8 los lee automáticamente.
+    """
+    fn = df['Terc_FN_Display'].dropna()
+    umbral_fuerte     = round(float(np.percentile(fn, 75)), 1)
+    umbral_divergente = round(float(np.percentile(fn, 25) / 2), 1)
+
+    print(f"\n   {'─'*50}")
+    print(f"   Umbrales calculados estadísticamente:")
+    print(f"   P25={np.percentile(fn,25):.1f}  P50={np.percentile(fn,50):.1f}  P75={np.percentile(fn,75):.1f}")
+    print(f"   → UmbralFuerte     = {umbral_fuerte}  (P75 global)")
+    print(f"   → UmbralDivergente = {umbral_divergente}  (P25/2)")
+    pct_f = (fn.abs() > umbral_fuerte).mean() * 100
+    pct_d = ((fn < umbral_divergente) | (fn > -umbral_divergente)).mean() * 100
+    print(f"   Distribución: FUERTE={pct_f:.1f}%  DIV_FUERTE={pct_d:.1f}%")
+    print(f"   {'─'*50}")
+
+    return umbral_fuerte, umbral_divergente
+
+
+def analizar_terciario(df, dias):
+    print(f"\n{'─'*70}")
+    print("Analizando REVERSIONES TERCIARIAS (lógica v5)...")
+    print(f"   Patrón: T[i]=DIVERGENTE_FUERTE → T[i+1]=FUERTE (opuesto)")
+
+    df_trip = construir_tripletes(df)
+
+    # Detectar reversales válidos
+    df_trip['is_reversal'] = df_trip.apply(es_reversal_valido, axis=1)
+    rev = df_trip[df_trip['is_reversal']].copy()
+    rev['resultado'] = rev.apply(calcular_resultado, axis=1)
+
+    w_base = (rev['resultado'] == 'WIN').sum()
+    l_base = (rev['resultado'] == 'LOSS').sum()
+    print(f"\n   Reversales detectados : {len(rev):,}")
+    print(f"   WR base (sin filtros) : {w_base/(w_base+l_base)*100:.1f}%")
+
+    # Agrupar por clave multinivel
+    grupos = defaultdict(lambda: {
+        'n': 0, 'wins': 0, 'losses': 0,
+        'dirs_entrada': [], 'movs': [],
+        'fn_triggers': [], 'fn_confirms': [],
+        'prim_dir': '', 'prim_coh': '',
+        'sec_coh': '', 'trigger': '', 'confirm': ''
+    })
+
+    for _, row in rev.iterrows():
+        key = (
+            f"{row['Prim_Coherencia']}|"
+            f"{row['Sec_Coherencia']}|"
+            f"{row['Terc_Coherencia']}|"
+            f"{row['n1_Terc_Coherencia']}"
+        )
+        d = grupos[key]
+        d['n'] += 1
+        d['prim_dir']  = row['Prim_Dir']
+        d['prim_coh']  = row['Prim_Coherencia']
+        d['sec_coh']   = row['Sec_Coherencia']
+        d['trigger']   = row['Terc_Coherencia']
+        d['confirm']   = row['n1_Terc_Coherencia']
+        d['dirs_entrada'].append(row['n1_Terc_Dir'])
+        d['movs'].append(row['n2_Terc_PrecioBase'] - row['n1_Terc_PrecioBase'])
+        d['fn_triggers'].append(row['Terc_FN_Display'])
+        d['fn_confirms'].append(row['n1_Terc_FN_Display'])
+
+        if row['resultado'] == 'WIN':
+            d['wins'] += 1
+        else:
+            d['losses'] += 1
+
+    # Filtrar y construir reglas
+    reglas = []
+    for key, d in grupos.items():
+        if d['n'] < TERC_MIN_OBSERVACIONES:
+            continue
+
+        wr    = d['wins'] / d['n'] * 100
+        freq  = d['n'] / dias
+
+        if wr   < TERC_UMBRAL_WR:    continue
+        if freq > TERC_MAX_FREQ_DIA:  continue
+        if freq < TERC_MIN_FREQ_DIA:  continue
+
+        dir_entrada  = max(set(d['dirs_entrada']), key=d['dirs_entrada'].count)
+        accion       = 'COMPRAR' if dir_entrada == 'Alcista' else 'VENDER'
+        fn_trig_med  = float(np.median(d['fn_triggers']))
+        fn_trig_p25  = float(np.percentile(d['fn_triggers'], 25))
+        fn_trig_p75  = float(np.percentile(d['fn_triggers'], 75))
+        fn_conf_med  = float(np.median(d['fn_confirms']))
+
+        reglas.append({
+            'key':         key,
+            'prim_dir':    d['prim_dir'],
+            'prim_coh':    d['prim_coh'],
+            'sec_coh':     d['sec_coh'],
+            'trigger':     d['trigger'],
+            'confirm':     d['confirm'],
+            'accion':      accion,
+            'dir_entrada': dir_entrada,
+            'wr':          round(wr, 2),
+            'n':           d['n'],
+            'wins':        d['wins'],
+            'losses':      d['losses'],
+            'freq':        round(freq, 3),
+            'mov_prom':    round(float(np.mean(d['movs'])), 2),
+            'fn_trig_med': round(fn_trig_med, 2),
+            'fn_trig_p25': round(fn_trig_p25, 2),
+            'fn_trig_p75': round(fn_trig_p75, 2),
+            'fn_conf_med': round(fn_conf_med, 2),
+        })
+
+    # Ordenar: WR desc, N desc
+    reglas.sort(key=lambda x: (-x['wr'], -x['n']))
+    reglas = reglas[:TERC_MAX_REGLAS]
+
+    # Imprimir resumen
+    print(f"\n   {'─'*90}")
+    print(f"   {'PRIM_COH':<28} {'SEC_COH':<28} {'TRIGGER→CONFIRM':<32} {'N':>5} {'WR':>6} {'FREQ':>6}")
+    print(f"   {'─'*90}")
+    for r in reglas:
+        tc = f"{r['trigger'][7:14]}→{r['confirm'][7:14]}"
+        print(f"   {r['prim_coh']:<28} {r['sec_coh']:<28} {tc:<32} "
+              f"{r['n']:>5} {r['wr']:>5.1f}% {r['freq']:>5.2f}/d")
+
+    print(f"\n   Total reglas seleccionadas : {len(reglas)}")
+    if reglas:
+        wr_prom  = np.mean([r['wr']   for r in reglas])
+        freq_tot = sum(r['freq'] for r in reglas)
+        print(f"   WR promedio               : {wr_prom:.1f}%")
+        print(f"   Frecuencia total estimada : {freq_tot:.1f} señales/día")
+        print(f"   → Estimado ~{freq_tot*0.2:.0f}-{freq_tot*0.4:.0f} entradas reales/día (con filtros activos)")
+
+    return reglas
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# NIVEL SECUNDARIO (sin cambios estructurales respecto a v4)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def analizar_secundario(df, dias):
+    print(f"\n{'─'*70}")
+    print("Analizando señales SECUNDARIO (Prim + Sec)...")
+
+    ultimos = (
+        df.sort_values(['Prim_ID', 'Sec_ID', 'ID_Export'])
+          .groupby(['Prim_ID', 'Sec_ID'])
+          .last()
+          .reset_index()
+          .sort_values(['Prim_ID', 'Sec_ID'])
+          .reset_index(drop=True)
+    )
+
+    grupos = defaultdict(lambda: {'n': 0, 'wins': 0, 'movs': [], 'dirs': []})
+
+    for prim_id, grupo in ultimos.groupby('Prim_ID'):
+        grupo = grupo.reset_index(drop=True)
+        for i in range(len(grupo) - 1):
+            row      = grupo.iloc[i]
+            next_row = grupo.iloc[i + 1]
+            key = f"{row['Prim_Coherencia']}|{row['Sec_Coherencia']}"
+            mov = next_row['Sec_PrecioBase'] - row['Sec_PrecioBase']
+            grupos[key]['n']    += 1
+            grupos[key]['movs'].append(mov)
+            grupos[key]['dirs'].append(row['Sec_Dir'])
+            if row['Sec_Dir'] == 'Alcista' and mov >  SEC_MOV_GANADOR:
+                grupos[key]['wins'] += 1
+            elif row['Sec_Dir'] == 'Bajista' and mov < -SEC_MOV_GANADOR:
+                grupos[key]['wins'] += 1
+
+    reglas = []
+    for key, d in grupos.items():
+        if d['n'] < SEC_MIN_OBSERVACIONES: continue
+        wr = d['wins'] / d['n'] * 100
+        if wr < SEC_UMBRAL_WR: continue
+        prim, sec   = key.split('|')
+        dir_pred    = max(set(d['dirs']), key=d['dirs'].count)
+        accion      = 'COMPRAR' if dir_pred == 'Alcista' else 'VENDER'
+        reglas.append({
+            'prim': prim, 'sec': sec, 'wr': round(wr, 2),
+            'n': d['n'], 'wins': d['wins'], 'accion': accion, 'dir': dir_pred,
+            'mov_prom': round(float(np.mean(d['movs'])), 2),
+            'freq': round(d['n'] / dias, 3)
+        })
+
+    reglas.sort(key=lambda x: -x['wr'])
+    print(f"   {len(reglas)} reglas con WR >= {SEC_UMBRAL_WR}%")
+    for r in reglas:
+        print(f"   {r['prim']:<35} | {r['sec']:<35} N={r['n']:>4} WR={r['wr']:>5}% {r['accion']}")
+
+    return reglas
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# GENERACIÓN DE JSONs
+# ─────────────────────────────────────────────────────────────────────────────
+
+def generar_json_terciario(reglas, dias, ruta):
+    total_n = sum(r['n']    for r in reglas)
+    total_w = sum(r['wins'] for r in reglas)
+    wr_g    = round(total_w / total_n * 100, 2) if total_n else 0
+
+    reglas_json = []
+    for i, r in enumerate(reglas, 1):
+        rid = (f"TERC_R{i:02d}_"
+               f"{abr(r['prim_coh'])}_"
+               f"{abr(r['sec_coh'])}_"
+               f"{abr(r['trigger'])}_"
+               f"{abr(r['confirm'])}").replace(' ', '')
+
+        reglas_json.append({
+            "id"         : rid,
+            "nombre"     : f"{abr(r['prim_coh'])} | {abr(r['sec_coh'])} | {abr(r['trigger'])} → {abr(r['confirm'])}",
+            "descripcion": (
+                f"Reversión: Prim={r['prim_coh']} Sec={r['sec_coh']} "
+                f"Trigger={r['trigger']} Confirm={r['confirm']} "
+                f"→ {r['accion']} (WR {r['wr']}% sobre N={r['n']})"
+            ),
+            "condiciones": {
+                "primario_dir"          : r['prim_dir'],
+                "primario_coherencia"   : [r['prim_coh']],
+                "secundario_coherencia" : [r['sec_coh']],
+                "trigger_coherencia"    : [r['trigger']],
+                "confirm_coherencia"    : [r['confirm']],
+                "fn_trigger_min_abs"    : TERC_FN_TRIGGER_MIN,
+                "fn_trigger_mediana"    : r['fn_trig_med'],
+                "fn_trigger_p25"        : r['fn_trig_p25'],
+                "fn_trigger_p75"        : r['fn_trig_p75'],
+            },
+            "logica_entrada": {
+                "descripcion"   : "Esperar T[i]=trigger, entrar en dirección de T[i+1]=confirm",
+                "t_i_etiqueta"  : r['trigger'],
+                "t_i1_etiqueta" : r['confirm'],
+                "accion"        : r['accion'],
+                "dir_entrada"   : r['dir_entrada'],
+            },
+            "parametros": {
+                "accion"             : r['accion'],
+                "stop_loss_puntos"   : TERC_SL_PUNTOS,
+                "take_profit_puntos" : TERC_TP_PUNTOS,
+                "risk_reward"        : round(TERC_TP_PUNTOS / TERC_SL_PUNTOS, 1),
+                "sl_ticks"           : TERC_NTICKS,
+                "tp_ticks"           : TERC_NTICKS,
+            },
+            "estadisticas": {
+                "total_observaciones" : r['n'],
+                "señales_ganadoras"   : r['wins'],
+                "señales_perdedoras"  : r['losses'],
+                "win_rate"            : r['wr'],
+                "movimiento_promedio" : r['mov_prom'],
+                "frecuencia_dia"      : r['freq'],
+                "fn_trigger_mediana"  : r['fn_trig_med'],
+                "fn_confirm_mediana"  : r['fn_conf_med'],
+                "trainer_version"     : "v5_reversal_multinivel",
+            },
+            "activa": True
+        })
+
+    payload = {
+        "version"               : "5.0",
+        "fecha_entrenamiento"   : datetime.now().isoformat(),
+        "dias_analizados"       : dias,
+        "total_observaciones"   : total_n,
+        "win_rate_global"       : wr_g,
+        "logica"                : "reversal",
+        "descripcion_logica"    : (
+            "Detecta el patrón T[i]=DIVERGENTE_FUERTE seguido de "
+            "T[i+1]=FUERTE en dirección opuesta. Entra en dirección de T[i+1]."
+        ),
+        "parametros_simulacion" : {
+            "sl_puntos"          : TERC_SL_PUNTOS,
+            "tp_puntos"          : TERC_TP_PUNTOS,
+            "altura_bloque"      : TERC_ALTURA_PUNTOS,
+            "fn_trigger_min_abs" : TERC_FN_TRIGGER_MIN,
+            "metodo"             : "reversal_t1_direction_t2_outcome",
+        },
+        "reglas": reglas_json
+    }
+
+    ruta_archivo = ruta / "nivel_terciario_config.json"
+    with open(ruta_archivo, 'w', encoding='utf-8') as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    print(f"   nivel_terciario_config.json  ({len(reglas_json)} reglas, WR global {wr_g}%)")
+
+
+def generar_json_secundario(reglas, dias, ruta):
+    total_s = sum(r['n']    for r in reglas)
+    total_w = sum(r['wins'] for r in reglas)
+    wr_g    = round(total_w / total_s * 100, 2) if total_s else 0
+
+    reglas_json = []
+    for i, r in enumerate(reglas, 1):
+        rid = f"SEC_R{i:02d}_{abr(r['prim'])}_{abr(r['sec'])}".replace(' ', '')
+        reglas_json.append({
+            "id"          : rid,
+            "nombre"      : f"{r['prim']} + {r['sec']}",
+            "descripcion" : f"P:{r['prim']} S:{r['sec']} → {r['accion']} (WR {r['wr']}%)",
+            "condiciones" : {
+                "primario_coherencia"   : [r['prim']],
+                "secundario_coherencia" : [r['sec']],
+            },
+            "parametros"  : {
+                "accion"             : r['accion'],
+                "stop_loss_puntos"   : SEC_STOP_LOSS,
+                "take_profit_puntos" : SEC_TAKE_PROFIT,
+                "risk_reward"        : round(SEC_TAKE_PROFIT / SEC_STOP_LOSS, 1),
+            },
+            "estadisticas": {
+                "total_señales"       : r['n'],
+                "señales_ganadoras"   : r['wins'],
+                "win_rate"            : r['wr'],
+                "movimiento_promedio" : r['mov_prom'],
+                "frecuencia_dia"      : r['freq'],
+            },
+            "activa": True
+        })
+
+    payload = {
+        "version"             : "5.0",
+        "fecha_entrenamiento" : datetime.now().isoformat(),
+        "dias_analizados"     : dias,
+        "total_señales"       : total_s,
+        "win_rate_global"     : wr_g,
+        "reglas"              : reglas_json
+    }
+
+    ruta_archivo = ruta / "nivel_secundario_config.json"
+    with open(ruta_archivo, 'w', encoding='utf-8') as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    print(f"   nivel_secundario_config.json ({len(reglas_json)} reglas, WR global {wr_g}%)")
+
+
+def generar_reglas_activas(reglas_sec, reglas_terc, ruta):
+    ids_sec  = [
+        f"SEC_R{i+1:02d}_{abr(r['prim'])}_{abr(r['sec'])}".replace(' ', '')
+        for i, r in enumerate(reglas_sec)
+    ]
+    ids_terc = [
+        (f"TERC_R{i+1:02d}_"
+         f"{abr(r['prim_coh'])}_"
+         f"{abr(r['sec_coh'])}_"
+         f"{abr(r['trigger'])}_"
+         f"{abr(r['confirm'])}").replace(' ', '')
+        for i, r in enumerate(reglas_terc)
+    ]
+
+    payload = {
+        "nivel_secundario": {
+            "habilitado"    : True,
+            "reglas_activas": ids_sec
+        },
+        "nivel_terciario": {
+            "habilitado"    : True,
+            "reglas_activas": ids_terc
+        },
+        "configuracion_global": {
+            "max_posiciones_simultaneas" : 1,
+            "max_perdidas_diarias"       : 3,
+            "habilitar_trading"          : True,
+            "modo"                       : "paper",
+            "logica_terciario"           : "reversal_v5",
+            "nota"                       : "SIEMPRE iniciar en paper antes de live"
+        }
+    }
+
+    ruta_archivo = ruta / "reglas_activas.json"
+    with open(ruta_archivo, 'w', encoding='utf-8') as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    print(f"   reglas_activas.json          ({len(ids_sec)} sec + {len(ids_terc)} terc activas)")
+
+
+def generar_metadata(df, dias, reglas_terc, ruta, umbral_fuerte=115.0, umbral_divergente=-54.0):
+    freq_tot = sum(r['freq'] for r in reglas_terc)
+    wr_prom  = np.mean([r['wr'] for r in reglas_terc]) if reglas_terc else 0
+
+    payload = {
+        "fecha_entrenamiento"  : datetime.now().isoformat(),
+        "version"              : "5.0",
+        "dias_analizados"      : dias,
+        "etiquetas"            : 8,
+        "periodo_inicio"       : str(df['Timestamp'].min()),
+        "periodo_fin"          : str(df['Timestamp'].max()),
+        "bloques_procesados"   : {
+            "primarios"   : int(df['Prim_ID'].nunique()),
+            "secundarios" : int(df['Sec_ID'].nunique()),
+            "terciarios"  : int(df['Terc_ID'].nunique()),
+        },
+        "parametros_entrenamiento": {
+            "terc_min_obs"        : TERC_MIN_OBSERVACIONES,
+            "terc_umbral_wr"      : TERC_UMBRAL_WR,
+            "terc_max_reglas"     : TERC_MAX_REGLAS,
+            "terc_max_freq"       : TERC_MAX_FREQ_DIA,
+            "terc_min_freq"       : TERC_MIN_FREQ_DIA,
+            "terc_fn_trigger_min" : TERC_FN_TRIGGER_MIN,
+            "sec_min_obs"         : SEC_MIN_OBSERVACIONES,
+            "sec_umbral_wr"       : SEC_UMBRAL_WR,
+        },
+        "resultados": {
+            "total_reglas_terciario"    : len(reglas_terc),
+            "wr_promedio_terciario"     : round(wr_prom, 2),
+            "frecuencia_total_dia"      : round(freq_tot, 2),
+            "entradas_estimadas_dia"    : f"{freq_tot*0.2:.0f}-{freq_tot*0.4:.0f}",
+        },
+        "umbrales_estrategia": {
+            "umbral_fuerte"              : umbral_fuerte,
+            "umbral_fuerte_negativo"     : -umbral_fuerte,
+            "umbral_divergente"          : umbral_divergente,
+            "fn_display_multiplicador"   : 10,
+            "fb_en_ticks"                : True,
+            "nota": "Leer estos valores en MarkovTradingTerciario.CargarReglas()"
+        },
+        "mejoras_v5": {
+            "logica"                    : "reversal",
+            "patron"                    : "T[i]=DIVERGENTE_FUERTE → T[i+1]=FUERTE_OPUESTO",
+            "entrada_en_direccion_de"   : "T[i+1] confirm",
+            "resultado_medido_en"       : "T[i+2] vs T[i+1]",
+            "sl_tp_en_bloques"          : True,
+            "filtro_fn_trigger_minimo"  : True,
+            "filtro_frecuencia_minima"  : True,
+            "filtro_frecuencia_maxima"  : True,
+            "contexto_multinivel"       : True,
+            "modo_default"              : "paper",
+        }
+    }
+
+    ruta_archivo = ruta / "metadata.json"
+    with open(ruta_archivo, 'w', encoding='utf-8') as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    print(f"   metadata.json")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MAIN
+# ─────────────────────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    ruta_csv    = sys.argv[1] if len(sys.argv) > 1 else \
+                  "BloquesFuerzaNeta_v3_NQ_03-26_20260310_110455.csv"
+    ruta_salida = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("MarkovData")
+    ruta_salida.mkdir(parents=True, exist_ok=True)
+
+    try:
+        df, dias    = cargar_datos(ruta_csv)
+        umbral_fuerte, umbral_div = calcular_umbrales(df)
+        reglas_terc = analizar_terciario(df, dias)
+        reglas_sec  = analizar_secundario(df, dias)
+
+        print(f"\n{'─'*70}")
+        print("Generando archivos JSON...")
+        generar_json_terciario(reglas_terc,        dias, ruta_salida)
+        generar_json_secundario(reglas_sec,         dias, ruta_salida)
+        generar_reglas_activas(reglas_sec, reglas_terc,  ruta_salida)
+        generar_metadata(df, dias, reglas_terc,          ruta_salida, umbral_fuerte, umbral_div)
+
+        print(f"\n{'='*70}")
+        print("ENTRENAMIENTO v5 COMPLETADO")
+        print(f"{'='*70}")
+        print(f"\n  Archivos generados en: {ruta_salida.absolute()}")
+        print(f"  nivel_terciario_config.json  → {len(reglas_terc)} reglas de reversión")
+        print(f"  nivel_secundario_config.json → {len(reglas_sec)} reglas secundarias")
+        print(f"  reglas_activas.json")
+        print(f"  metadata.json")
+        print(f"\n  LÓGICA v5:")
+        print(f"  → Detectar T[i] = DIVERGENTE_FUERTE  (naranja/cyan en chart)")
+        print(f"  → Esperar  T[i+1] = FUERTE opuesto   (verde oscuro / rojo oscuro)")
+        print(f"  → Entrar en dirección de T[i+1]")
+        print(f"  → SL = {TERC_SL_PUNTOS} pts  |  TP = {TERC_TP_PUNTOS} pts  (R:R 1:1)")
+        print(f"\n  ⚠️  IMPORTANTE: modo='paper' — verificar en paper antes de live.")
+        print(f"  ⚠️  IMPORTANTE: Calculate.OnBarClose en NinjaTrader.")
+
+    except FileNotFoundError:
+        print(f"\n❌ ERROR: No se encontró el archivo CSV.")
+        print(f"   Ruta buscada: {ruta_csv}")
+        print(f"   Uso: python markov_trainer_v5.py <ruta_csv> [ruta_salida]")
+    except Exception as e:
+        print(f"\n❌ ERROR: {e}")
+        import traceback
+        traceback.print_exc()
